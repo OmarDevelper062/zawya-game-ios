@@ -1,0 +1,107 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Generate app icon
+        run: |
+          python3 - << 'PY'
+          import struct, zlib, math
+
+          W = H = 1024
+          SEGMENTS = [((312, 312), (712, 312)),
+                      ((712, 312), (312, 712)),
+                      ((312, 712), (712, 712))]
+          RADIUS = 64
+
+          def seg_dist(px, py, a, b):
+              ax, ay = a; bx, by = b
+              dx, dy = bx - ax, by - ay
+              t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy)))
+              cx, cy = ax + t * dx, ay + t * dy
+              return math.hypot(px - cx, py - cy)
+
+          def pixel(x, y):
+              t = y / H
+              bg = (int(11 + 4 * t), int(18 + 8 * t), int(32 + 14 * t))
+              d_center = math.hypot(x - 512, y - 512)
+              if abs(d_center - 402) <= 7:
+                  return (46, 168, 255)
+              if 220 <= x <= 804 and 220 <= y <= 804:
+                  if min(seg_dist(x, y, a, b) for a, b in SEGMENTS) <= RADIUS:
+                      g = (y - 248) / 528
+                      return (255, int(209 - 27 * g), int(102 - 63 * g))
+              return bg
+
+          raw = bytearray()
+          for y in range(H):
+              raw.append(0)
+              for x in range(W):
+                  raw.extend(pixel(x, y))
+
+          def chunk(tag, data):
+              c = struct.pack(">I", len(data)) + tag + data
+              c += struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+              return c
+
+          png = b"\x89PNG\r\n\x1a\n"
+          png += chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
+          png += chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+          png += chunk(b"IEND", b"")
+          out = "ZawyaGame/Assets.xcassets/AppIcon.appiconset/icon-1024.png"
+          with open(out, "wb") as f:
+              f.write(png)
+          print("icon written", out, len(png))
+          PY
+
+      - name: Build unsigned app
+        run: |
+          xcodebuild \
+            -project ZawyaGame.xcodeproj \
+            -scheme ZawyaGame \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        run: |
+          APP_PATH=$(find build/Build/Products -name "ZawyaGame.app" -maxdepth 3 | head -1)
+          echo "App: $APP_PATH"
+          test -n "$APP_PATH"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r zawya-game.ipa Payload
+          ls -lh zawya-game.ipa
+          unzip -l zawya-game.ipa | head -30
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: zawya-game-ipa
+          path: zawya-game.ipa
+          if-no-files-found: error
+
+      - name: Publish IPA release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="ipa-${{ github.run_number }}"
+          gh release create "$TAG" zawya-game.ipa \
+            --title "لعبة زاوية IPA $TAG" \
+            --notes "Unsigned IPA for sideloading with AltStore/Sideloadly."
